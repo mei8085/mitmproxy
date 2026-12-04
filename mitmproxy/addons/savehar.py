@@ -16,6 +16,7 @@ from mitmproxy import exceptions
 from mitmproxy import flow
 from mitmproxy import flowfilter
 from mitmproxy import http
+from mitmproxy import redact
 from mitmproxy import types
 from mitmproxy import version
 from mitmproxy.addonmanager import Loader
@@ -56,7 +57,13 @@ class SaveHar:
 
         for f in flows:
             if isinstance(f, http.HTTPFlow):
-                entries.append(self.flow_entry(f, servers_seen))
+                # All HAR entries are derived from the redacted copy, so the
+                # URL, headers, cookies, queryString and postData views stay
+                # consistent. The original flow (and its later native save
+                # / replay use) is untouched.
+                redacted = redact.redact_for_export(f)
+                assert isinstance(redacted, http.HTTPFlow)
+                entries.append(self.flow_entry(redacted, servers_seen))
             else:
                 skipped += 1
 
@@ -87,6 +94,11 @@ class SaveHar:
             For mitmdump, enabling this option will mean that flows are kept in memory.
             """,
         )
+        # Register the shared export-redaction options here as well, so that
+        # HAR-only setups and tests can configure redaction without loading
+        # the `export` addon. `add_redaction_options` is a no-op once the
+        # options already exist (the full default addon set loads both).
+        redact.add_redaction_options(loader)
 
     def configure(self, updated):
         if "save_stream_filter" in updated:

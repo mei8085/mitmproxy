@@ -7,6 +7,13 @@
 
 ## Unreleased: mitmproxy next
 
+- Add configurable export redaction (`export_redact`, `export_redact_param_names`,
+  `export_redact_header_names`). When enabled, HAR exports (`save.har`/`hardump`) and the
+  request export formats (`curl`, `httpie`, `raw`, `raw_request`, `raw_response`) are generated
+  from a redacted copy of each flow, so selected credentials and sensitive parameters are masked
+  consistently across URLs, headers, cookies, query/form/JSON representations and WebSocket text
+  frames. The in-memory flows and native mitmproxy saves used for replay are never modified, and
+  redaction is disabled by default to preserve the original export behaviour.
 - Update aioquic to 1.9.0, which adds post-quantum key exchange and HelloRetryRequest support to
   QUIC. Cancelling an HTTP/3 request no longer cuts off a complete response the client has not
   acknowledged yet, and requests to an HTTP/3 server which sent GOAWAY fail straight away.

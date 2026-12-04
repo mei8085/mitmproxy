@@ -26,6 +26,9 @@ export interface OptionsState {
     emudhra: boolean;
     emudhra_old: boolean;
     export_preserve_original_ip: boolean;
+    export_redact: boolean;
+    export_redact_header_names: string[];
+    export_redact_param_names: string[];
     hardump: string;
     http2: boolean;
     http2_ping_keepalive: number;
@@ -136,6 +139,9 @@ export const defaultState: OptionsState = {
     emudhra: false,
     emudhra_old: false,
     export_preserve_original_ip: false,
+    export_redact: false,
+    export_redact_header_names: ["authorization", "proxy-authorization", "x-api-key", "api-key", "x-auth-token", "x-access-token", "x-csrf-token", "x-xsrf-token", "x-amz-security-token", "x-aws-security-token"],
+    export_redact_param_names: ["auth", "authorization", "credential", "credentials", "password", "passwd", "pwd", "pass", "old_password", "new_password", "confirm_password", "password_confirmation", "secret", "client_secret", "app_secret", "secret_key", "secretkey", "secret_access_key", "secret-access-key", "api_secret", "api-secret", "apisecret", "private_key", "privatekey", "token", "access_token", "access-token", "accesstoken", "refresh_token", "refresh-token", "refreshtoken", "id_token", "id-token", "idtoken", "auth_token", "auth-token", "authtoken", "csrf_token", "csrf-token", "csrftoken", "csrf", "xsrf_token", "xsrf-token", "x-csrf-token", "x-xsrf-token", "api_key", "api-key", "apikey", "otp", "otp_code", "otpcode", "verification_code", "verify_code", "sms_code", "pin", "session", "sessionid", "session_id", "session-id", "sid", "jsessionid", "phpsessid", "laravel_session", "asp.net_sessionid", "connect.sid"],
     hardump: "",
     http2: true,
     http2_ping_keepalive: 58,

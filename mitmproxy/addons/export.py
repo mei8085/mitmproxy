@@ -11,6 +11,7 @@ from mitmproxy import ctx
 from mitmproxy import exceptions
 from mitmproxy import flow
 from mitmproxy import http
+from mitmproxy import redact
 from mitmproxy.net.http.http1 import assemble
 from mitmproxy.utils import strutils
 
@@ -61,6 +62,7 @@ def request_content_for_console(request: http.Request) -> str:
 
 
 def curl_command(f: flow.Flow) -> str:
+    f = redact.redact_for_export(f)
     request = cleanup_request(f)
     pop_headers(request)
 
@@ -101,6 +103,7 @@ def curl_command(f: flow.Flow) -> str:
 
 
 def httpie_command(f: flow.Flow) -> str:
+    f = redact.redact_for_export(f)
     request = cleanup_request(f)
     pop_headers(request)
 
@@ -119,6 +122,7 @@ def httpie_command(f: flow.Flow) -> str:
 
 
 def raw_request(f: flow.Flow) -> bytes:
+    f = redact.redact_for_export(f)
     request = cleanup_request(f)
     if request.raw_content is None:
         raise exceptions.CommandError("Request content missing.")
@@ -126,6 +130,7 @@ def raw_request(f: flow.Flow) -> bytes:
 
 
 def raw_response(f: flow.Flow) -> bytes:
+    f = redact.redact_for_export(f)
     response = cleanup_response(f)
     if response.raw_content is None:
         raise exceptions.CommandError("Response content missing.")
@@ -134,6 +139,7 @@ def raw_response(f: flow.Flow) -> bytes:
 
 def raw(f: flow.Flow, separator=b"\r\n\r\n") -> bytes:
     """Return either the request or response if only one exists, otherwise return both"""
+    f = redact.redact_for_export(f)
     request_present = (
         isinstance(f, http.HTTPFlow) and f.request and f.request.raw_content is not None
     )
@@ -179,6 +185,7 @@ class Export:
             curl exports.
             """,
         )
+        redact.add_redaction_options(loader)
 
     @command.command("export.formats")
     def formats(self) -> Sequence[str]:

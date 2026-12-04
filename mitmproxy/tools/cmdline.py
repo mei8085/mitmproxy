@@ -107,6 +107,12 @@ def common_options(parser, opts):
     group = parser.add_argument_group("Modify Headers")
     opts.make_parser(group, "modify_headers", metavar="PATTERN", short="H")
 
+    # Export redaction (HAR and request export formats)
+    group = parser.add_argument_group("Export Redaction")
+    opts.make_parser(group, "export_redact")
+    opts.make_parser(group, "export_redact_param_names", metavar="NAMES")
+    opts.make_parser(group, "export_redact_header_names", metavar="NAMES")
+
 
 def mitmproxy(opts):
     parser = argparse.ArgumentParser(usage="%(prog)s [options]")
