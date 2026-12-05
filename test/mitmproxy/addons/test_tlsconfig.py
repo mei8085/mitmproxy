@@ -4,6 +4,7 @@ import ssl
 import time
 from pathlib import Path
 
+import aioquic.tls
 import pytest
 from cryptography import x509
 from OpenSSL import SSL
@@ -595,6 +596,104 @@ class TestTlsConfig:
 
             assert self.do_handshake(tssl_client, tssl_server)
             assert tssl_server.obj.getpeercert()
+
+    @pytest.fixture
+    def quic_server_requests_client_cert(self, monkeypatch):
+        """Make test QUIC servers request a client certificate during the handshake."""
+        orig_init = aioquic.tls.Context.__init__
+
+        def init_and_request_client_cert(self, *args, **kwargs):
+            orig_init(self, *args, **kwargs)
+            if not self._is_client:
+                self._request_client_certificate = True
+
+        monkeypatch.setattr(
+            aioquic.tls.Context, "__init__", init_and_request_client_cert
+        )
+
+    @pytest.mark.parametrize(
+        "client_certs",
+        [
+            "mitmproxy/net/data/verificationcerts/trusted-client-cert.pem",
+            "mitmproxy/net/data/verificationcerts/",
+        ],
+    )
+    def test_quic_client_cert_file(
+        self, tdata, client_certs, quic_server_requests_client_cert
+    ):
+        ta = tlsconfig.TlsConfig()
+        with taddons.context(ta) as tctx:
+            ctx = _ctx(tctx.options)
+            ctx.server.address = ("example.mitmproxy.org", 443)
+            tctx.configure(
+                ta,
+                client_certs=tdata.path(client_certs),
+                ssl_verify_upstream_trusted_ca=tdata.path(
+                    "mitmproxy/net/data/verificationcerts/trusted-root.crt"
+                ),
+            )
+
+            tls_start = quic.QuicTlsData(ctx.server, context=ctx)
+            ta.quic_start_server(tls_start)
+            settings = tls_start.settings
+            assert settings.certificate is not None
+            assert settings.certificate_private_key is not None
+            settings.alpn_protocols = ["h3"]
+            tssl_client = test_quic.SSLTest(settings=settings)
+            tssl_server = test_quic.SSLTest(server_side=True, alpn=["h3"])
+
+            assert self.quic_do_handshake(tssl_client, tssl_server)
+            # the server must have received the client certificate we configured.
+            peer_cert = tssl_server.quic.tls._peer_certificate
+            assert peer_cert is not None
+            assert (
+                peer_cert.subject.rfc4514_string()
+                == settings.certificate.subject.rfc4514_string()
+            )
+
+    @pytest.mark.parametrize(
+        "client_certs,match",
+        [
+            (
+                "mitmproxy/net/data/verificationcerts/private-public-mismatch.pem",
+                "does not match the certificate",
+            ),
+            (
+                "mitmproxy/net/data/verificationcerts/trusted-leaf.key",
+                "Unable to load PEM file",
+            ),
+        ],
+    )
+    def test_quic_client_cert_invalid(self, tdata, client_certs, match):
+        ta = tlsconfig.TlsConfig()
+        with taddons.context(ta) as tctx:
+            ctx = _ctx(tctx.options)
+            ctx.server.address = ("example.mitmproxy.org", 443)
+            tctx.configure(ta, client_certs=tdata.path(client_certs))
+
+            tls_start = quic.QuicTlsData(ctx.server, context=ctx)
+            with pytest.raises(RuntimeError, match=match):
+                ta.quic_start_server(tls_start)
+            # the connection must fail instead of falling back to a
+            # handshake without the configured client certificate.
+            assert tls_start.settings is None
+
+    def test_quic_client_cert_not_found(self, tdata):
+        """No client cert if the client_certs directory has no matching file."""
+        ta = tlsconfig.TlsConfig()
+        with taddons.context(ta) as tctx:
+            ctx = _ctx(tctx.options)
+            ctx.server.address = ("no-client-cert.mitmproxy.org", 443)
+            tctx.configure(
+                ta,
+                client_certs=tdata.path("mitmproxy/net/data/verificationcerts/"),
+            )
+
+            tls_start = quic.QuicTlsData(ctx.server, context=ctx)
+            ta.quic_start_server(tls_start)
+            assert tls_start.settings.certificate is None
+            assert tls_start.settings.certificate_chain == []
+            assert tls_start.settings.certificate_private_key is None
 
     async def test_ca_expired(self, monkeypatch, caplog):
         monkeypatch.setattr(certs.Cert, "has_expired", lambda self: True)

@@ -7,6 +7,8 @@
 
 ## Unreleased: mitmproxy next
 
+- Present the configured `client_certs` client certificate to upstream servers
+  on HTTP/3 (QUIC) connections, matching the existing behavior for TLS over TCP.
 - Update aioquic to 1.9.0, which adds post-quantum key exchange and HelloRetryRequest support to
   QUIC. Cancelling an HTTP/3 request no longer cuts off a complete response the client has not
   acknowledged yet, and requests to an HTTP/3 server which sent GOAWAY fail straight away.

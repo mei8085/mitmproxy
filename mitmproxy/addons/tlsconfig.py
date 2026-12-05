@@ -11,6 +11,11 @@ from typing import TypedDict
 from aioquic.h3.connection import H3_ALPN
 from aioquic.tls import CipherSuite
 from cryptography import x509
+from cryptography.hazmat.primitives.asymmetric import dsa
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.serialization import Encoding
+from cryptography.hazmat.primitives.serialization import PublicFormat
 from OpenSSL import SSL
 
 from mitmproxy import certs
@@ -128,6 +133,42 @@ def alpn_select_callback(conn: SSL.Connection, options: list[bytes]) -> Any:
             return alpn
     else:
         return SSL.NO_OVERLAPPING_PROTOCOLS
+
+
+ClientCertChain = tuple[
+    x509.Certificate,
+    list[x509.Certificate],
+    dsa.DSAPrivateKey | ec.EllipticCurvePrivateKey | rsa.RSAPrivateKey,
+]
+"""A client certificate's leaf, additional chain certificates, and private key."""
+
+
+def _load_client_cert(client_cert: str) -> ClientCertChain:
+    """
+    Load a PEM file containing a client certificate, its private key, and any
+    additional chain certificates (leaf first, mirroring OpenSSL's
+    `SSL_CTX_use_certificate_chain_file` semantics).
+    """
+    try:
+        raw = Path(client_cert).read_bytes()
+        private_key = certs.load_pem_private_key(raw, password=None)
+        # raises if the file does not contain any certificates.
+        chain = x509.load_pem_x509_certificates(raw)
+    except (OSError, TypeError, ValueError) as e:
+        raise RuntimeError(f"Cannot load TLS client certificate: {e}") from e
+    leaf, *extra_chain_certs = chain
+    leaf_public_key = leaf.public_key().public_bytes(
+        Encoding.PEM, PublicFormat.SubjectPublicKeyInfo
+    )
+    private_public_key = private_key.public_key().public_bytes(
+        Encoding.PEM, PublicFormat.SubjectPublicKeyInfo
+    )
+    if leaf_public_key != private_public_key:
+        raise RuntimeError(
+            f"Cannot load TLS client certificate: "
+            f"the private key in {client_cert} does not match the certificate."
+        )
+    return leaf, extra_chain_certs, private_key
 
 
 class TlsConfig:
@@ -345,16 +386,7 @@ class TlsConfig:
             net_tls.Version[ctx.options.tls_version_server_min]
         )
 
-        client_cert: str | None = None
-        if ctx.options.client_certs:
-            client_certs = os.path.expanduser(ctx.options.client_certs)
-            if os.path.isfile(client_certs):
-                client_cert = client_certs
-            else:
-                server_name: str = server.sni or server.address[0]
-                p = os.path.join(client_certs, f"{server_name}.pem")
-                if os.path.isfile(p):
-                    client_cert = p
+        client_cert = self._client_cert_file(server)
 
         ssl_ctx = net_tls.create_proxy_server_context(
             method=net_tls.Method.DTLS_CLIENT_METHOD
@@ -405,6 +437,27 @@ class TlsConfig:
 
         tls_start.ssl_conn.set_connect_state()
 
+    @staticmethod
+    def _client_cert_file(server: connection.Server) -> str | None:
+        """
+        Determine the client certificate to present to the upstream server, if any.
+
+        The `client_certs` option either points to a single PEM file that is used
+        for all servers, or to a directory containing individual `<server>.pem`
+        files, which are selected based on the server's SNI or address.
+        """
+        if not ctx.options.client_certs:
+            return None
+        client_certs = os.path.expanduser(ctx.options.client_certs)
+        if os.path.isfile(client_certs):
+            return client_certs
+        assert server.address
+        server_name: str = server.sni or server.address[0]
+        p = os.path.join(client_certs, f"{server_name}.pem")
+        if os.path.isfile(p):
+            return p
+        return None
+
     def quic_start_client(self, tls_start: quic.QuicTlsData) -> None:
         """Establish QUIC between client and proxy."""
         if tls_start.settings is not None:
@@ -450,7 +503,6 @@ class TlsConfig:
         """Establish QUIC between proxy and server."""
         if tls_start.settings is not None:
             return  # a user addon has already provided the settings.
-        tls_start.settings = quic.QuicTlsSettings()
 
         # keep the following part in sync with `tls_start_server`
         assert isinstance(tls_start.conn, connection.Server)
@@ -458,11 +510,6 @@ class TlsConfig:
         client: connection.Client = tls_start.context.client
         server: connection.Server = tls_start.conn
         assert server.address
-
-        if ctx.options.ssl_insecure:
-            tls_start.settings.verify_mode = ssl.CERT_NONE
-        else:
-            tls_start.settings.verify_mode = ssl.CERT_REQUIRED
 
         if server.sni is None:
             server.sni = client.sni or server.address[0]
@@ -477,6 +524,21 @@ class TlsConfig:
         if not server.cipher_list and ctx.options.ciphers_server:
             server.cipher_list = ctx.options.ciphers_server.split(":")
 
+        # Load the client certificate before assigning `tls_start.settings`:
+        # If loading fails, `settings` must remain `None` so that the QUIC layer
+        # aborts the connection with a clear error instead of silently continuing
+        # the handshake without the configured client certificate.
+        client_cert: ClientCertChain | None = None
+        if client_cert_file := self._client_cert_file(server):
+            client_cert = _load_client_cert(client_cert_file)
+
+        tls_start.settings = quic.QuicTlsSettings()
+
+        if ctx.options.ssl_insecure:
+            tls_start.settings.verify_mode = ssl.CERT_NONE
+        else:
+            tls_start.settings.verify_mode = ssl.CERT_REQUIRED
+
         # set context parameters
         if server.cipher_list:
             tls_start.settings.cipher_suites = [
@@ -488,7 +550,11 @@ class TlsConfig:
             ]
 
         # set the certificates
-        # NOTE client certificates are not supported
+        if client_cert is not None:
+            leaf, extra_chain_certs, private_key = client_cert
+            tls_start.settings.certificate = leaf
+            tls_start.settings.certificate_chain = extra_chain_certs
+            tls_start.settings.certificate_private_key = private_key
         tls_start.settings.ca_path = ctx.options.ssl_verify_upstream_trusted_confdir
         tls_start.settings.ca_file = ctx.options.ssl_verify_upstream_trusted_ca
 
