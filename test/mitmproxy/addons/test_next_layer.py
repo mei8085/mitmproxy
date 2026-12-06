@@ -10,8 +10,11 @@ from unittest.mock import MagicMock
 import pytest
 
 from mitmproxy.addons.next_layer import _starts_like_quic
+from mitmproxy.addons.next_layer import authority_hostname
+from mitmproxy.addons.next_layer import canonical_host
 from mitmproxy.addons.next_layer import NeedsMoreData
 from mitmproxy.addons.next_layer import NextLayer
+from mitmproxy.addons.next_layer import regex_matches_any
 from mitmproxy.addons.next_layer import stack_match
 from mitmproxy.connection import Address
 from mitmproxy.connection import Client
@@ -145,6 +148,36 @@ http_get_absolute = b"GET http://example.com/ HTTP/1.1\r\n\r\n"
 http_connect = b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"
 
 
+def make_client_hello_with_sni(sni: str) -> bytes:
+    """
+    Build a minimal but well-formed TLS ClientHello record carrying a single SNI
+    extension with the given (possibly trailing-dot) hostname. This lets tests
+    forge arbitrary ClientHello SNI values without relying on captured bytes.
+    """
+    sni_bytes = sni.encode("ascii")
+    server_name = b"\x00" + len(sni_bytes).to_bytes(2, "big") + sni_bytes
+    server_name_list = len(server_name).to_bytes(2, "big") + server_name
+    sni_extension = (
+        b"\x00\x00" + len(server_name_list).to_bytes(2, "big") + server_name_list
+    )
+    client_hello_body = (
+        b"\x03\x03"  # client version: TLS 1.2
+        + b"\x11" * 32  # random
+        + b"\x00"  # session ID length
+        + b"\x00\x02\x13\x01"  # cipher suites
+        + b"\x01\x00"  # compression methods: null
+        + len(sni_extension).to_bytes(2, "big")
+        + sni_extension
+    )
+    handshake = b"\x01" + len(client_hello_body).to_bytes(3, "big") + client_hello_body
+    return b"\x16\x03\x01" + len(handshake).to_bytes(2, "big") + handshake
+
+
+def make_http_get(host: str, port: int | None = None) -> bytes:
+    authority = host if port is None else f"{host}:{port}"
+    return f"GET / HTTP/1.1\r\nHost: {authority}\r\n\r\n".encode("ascii")
+
+
 class TestNextLayer:
     @pytest.mark.parametrize(
         "ignore, allow, transport_protocol, server_address, data_client, result",
@@ -273,8 +306,8 @@ class TestNextLayer:
                 "tcp",
                 "decoy",
                 client_hello_with_extensions,
-                True,
-                id="sni mismatch",
+                False,
+                id="sni mismatch: forged SNI cannot trigger ignore_hosts",
             ),
             pytest.param(
                 ["example.com"],
@@ -373,8 +406,8 @@ class TestNextLayer:
                 "tcp",
                 "decoy",
                 client_hello_with_extensions,
-                False,
-                id="allow: sni mismatch",
+                True,
+                id="allow: forged SNI mismatch falls back to ignore",
             ),
             # allow with ignore
             pytest.param(
@@ -485,6 +518,535 @@ class TestNextLayer:
             nl.next_layer(m)
             assert not m.layer
             assert "Deferring layer decision" in caplog.text
+
+
+# Patterns used by the exemption-boundary matrix: the enterprise exempts a
+# certificate-pinned hostname.
+PINNED_PATTERN = r"pinned\.example\.com"
+PINNED_NAME = "pinned.example.com"
+FORGED_NAME = PINNED_NAME
+TARGET_NAME = "policy-target.example"
+TRANSPARENT_IP = ("192.0.2.10", 443)
+
+
+@pytest.mark.parametrize(
+    "mode_spec, server_address, data_client, ignore_hosts, allow_hosts, "
+    "client_sni, expected",
+    [
+        # ------------------------------------------------------------------
+        # ignore_hosts: a *consistent* client-asserted name must still grant
+        # the legitimate certificate-pinning exemption in every mode.
+        # ------------------------------------------------------------------
+        pytest.param(
+            "regular",
+            (PINNED_NAME, 443),
+            make_client_hello_with_sni(PINNED_NAME),
+            [PINNED_PATTERN],
+            [],
+            None,
+            True,
+            id="ignore/regular: consistent ClientHello SNI exempts pinned site",
+        ),
+        pytest.param(
+            "upstream:http://upstream-proxy.example:8080",
+            (PINNED_NAME, 443),
+            make_client_hello_with_sni(PINNED_NAME),
+            [PINNED_PATTERN],
+            [],
+            None,
+            True,
+            id="ignore/upstream: consistent ClientHello SNI exempts pinned site",
+        ),
+        pytest.param(
+            "transparent",
+            TRANSPARENT_IP,
+            make_client_hello_with_sni(PINNED_NAME),
+            [PINNED_PATTERN],
+            [],
+            None,
+            True,
+            id="ignore/transparent: SNI name still exempts pinned site via IP destination",
+        ),
+        pytest.param(
+            "reverse:https://pinned.example.com:443",
+            (PINNED_NAME, 443),
+            make_client_hello_with_sni(PINNED_NAME),
+            [PINNED_PATTERN],
+            [],
+            None,
+            True,
+            id="ignore/reverse: consistent SNI matches operator-configured target",
+        ),
+        pytest.param(
+            "wireguard",
+            TRANSPARENT_IP,
+            make_client_hello_with_sni(PINNED_NAME),
+            [PINNED_PATTERN],
+            [],
+            None,
+            True,
+            id="ignore/wireguard: SNI name still exempts pinned site",
+        ),
+        pytest.param(
+            "local",
+            TRANSPARENT_IP,
+            make_http_get(PINNED_NAME, 80),
+            [PINNED_PATTERN],
+            [],
+            None,
+            True,
+            id="ignore/local: consistent Host header exempts pinned site",
+        ),
+        pytest.param(
+            "regular",
+            (PINNED_NAME, 80),
+            make_http_get(PINNED_NAME, 80),
+            [PINNED_PATTERN],
+            [],
+            None,
+            True,
+            id="ignore/regular: consistent Host header exempts pinned site",
+        ),
+        pytest.param(
+            "regular",
+            (PINNED_NAME, 443),
+            make_client_hello_with_sni(PINNED_NAME + "."),
+            [PINNED_PATTERN],
+            [],
+            None,
+            True,
+            id="ignore/regular: trailing root dot in SNI is normalized as consistent",
+        ),
+        pytest.param(
+            "transparent",
+            ("192.0.2.10", 80),
+            make_http_get(PINNED_NAME, 80),
+            [PINNED_PATTERN],
+            [],
+            None,
+            True,
+            id="ignore/transparent: Host header name still exempts pinned site",
+        ),
+        # The SNI of an already established client TLS session is a second
+        # forgeable channel and must be handled the same way.
+        pytest.param(
+            "regular",
+            (PINNED_NAME, 443),
+            b"",
+            [PINNED_PATTERN],
+            [],
+            PINNED_NAME,
+            True,
+            id="ignore/regular: consistent existing client.sni exempts",
+        ),
+        # Authoritative IP-based patterns remain the bulletproof exemption in
+        # transparent/WireGuard/local modes, independent of any forged name.
+        pytest.param(
+            "transparent",
+            TRANSPARENT_IP,
+            make_client_hello_with_sni("totally-different.example"),
+            [r"192\.0\.2\.10:443"],
+            [],
+            None,
+            True,
+            id="ignore/transparent: authoritative IP pattern matches regardless of SNI",
+        ),
+        pytest.param(
+            "wireguard",
+            TRANSPARENT_IP,
+            make_client_hello_with_sni("totally-different.example"),
+            [r"192\.0\.2\.10:443"],
+            [],
+            None,
+            True,
+            id="ignore/wireguard: authoritative IP pattern matches regardless of SNI",
+        ),
+        pytest.param(
+            "local",
+            TRANSPARENT_IP,
+            make_client_hello_with_sni("totally-different.example"),
+            [r"192\.0\.2\.10:443"],
+            [],
+            None,
+            True,
+            id="ignore/local: authoritative IP pattern matches regardless of SNI",
+        ),
+        # WireGuard's internal DNS endpoint must never be ignored even when a
+        # catch-all ignore pattern is configured (mitmproxy owns that DNS path).
+        pytest.param(
+            "wireguard",
+            ("10.0.0.53", 53),
+            dns_query,
+            [".+"],
+            [],
+            None,
+            False,
+            id="ignore/wireguard: 10.0.0.53:53 DNS is always processed",
+        ),
+        # ------------------------------------------------------------------
+        # ignore_hosts: a *forged* claimed name that contradicts the
+        # authoritative destination must NOT grant the exemption. The
+        # connection proceeds to interception and later policy.
+        # ------------------------------------------------------------------
+        pytest.param(
+            "regular",
+            (TARGET_NAME, 443),
+            make_client_hello_with_sni(FORGED_NAME),
+            [PINNED_PATTERN],
+            [],
+            None,
+            False,
+            id="mismatch/ignore/regular: forged SNI vs CONNECT target is not ignored",
+        ),
+        pytest.param(
+            "upstream:http://upstream-proxy.example:8080",
+            (TARGET_NAME, 443),
+            make_client_hello_with_sni(FORGED_NAME),
+            [PINNED_PATTERN],
+            [],
+            None,
+            False,
+            id="mismatch/ignore/upstream: forged SNI vs CONNECT target is not ignored",
+        ),
+        pytest.param(
+            "reverse:https://policy-target.example:443",
+            (TARGET_NAME, 443),
+            make_client_hello_with_sni(FORGED_NAME),
+            [PINNED_PATTERN],
+            [],
+            None,
+            False,
+            id="mismatch/ignore/reverse: forged SNI vs operator target is not ignored",
+        ),
+        pytest.param(
+            "regular",
+            (TARGET_NAME, 80),
+            make_http_get(FORGED_NAME, 80),
+            [PINNED_PATTERN],
+            [],
+            None,
+            False,
+            id="mismatch/ignore/regular: forged Host vs CONNECT target is not ignored",
+        ),
+        pytest.param(
+            "reverse:http://policy-target.example:80",
+            (TARGET_NAME, 80),
+            make_http_get(FORGED_NAME, 80),
+            [PINNED_PATTERN],
+            [],
+            None,
+            False,
+            id="mismatch/ignore/reverse: forged Host vs reverse target is not ignored",
+        ),
+        pytest.param(
+            "regular",
+            (TARGET_NAME, 443),
+            b"",
+            [PINNED_PATTERN],
+            [],
+            FORGED_NAME,
+            False,
+            id="mismatch/ignore/regular: forged existing client.sni is rejected",
+        ),
+        # ------------------------------------------------------------------
+        # allow_hosts: the allowlist gates interception. A consistent name
+        # allows the connection; a forged conflicting name must not broaden
+        # the allowlist, so the connection falls back to ignore/passthrough.
+        # ------------------------------------------------------------------
+        pytest.param(
+            "regular",
+            (PINNED_NAME, 443),
+            make_client_hello_with_sni(PINNED_NAME),
+            [],
+            [PINNED_PATTERN],
+            None,
+            False,
+            id="allow/regular: consistent name is allowed (not ignored)",
+        ),
+        pytest.param(
+            "transparent",
+            TRANSPARENT_IP,
+            make_client_hello_with_sni(PINNED_NAME),
+            [],
+            [PINNED_PATTERN],
+            None,
+            False,
+            id="allow/transparent: consistent SNI name is allowed",
+        ),
+        pytest.param(
+            "regular",
+            (TARGET_NAME, 443),
+            make_client_hello_with_sni(FORGED_NAME),
+            [],
+            [PINNED_PATTERN],
+            None,
+            True,
+            id="mismatch/allow/regular: forged SNI cannot allow a different target",
+        ),
+        pytest.param(
+            "upstream:http://upstream-proxy.example:8080",
+            (TARGET_NAME, 443),
+            make_client_hello_with_sni(FORGED_NAME),
+            [],
+            [PINNED_PATTERN],
+            None,
+            True,
+            id="mismatch/allow/upstream: forged SNI cannot allow a different target",
+        ),
+        pytest.param(
+            "reverse:https://policy-target.example:443",
+            (TARGET_NAME, 443),
+            make_client_hello_with_sni(FORGED_NAME),
+            [],
+            [PINNED_PATTERN],
+            None,
+            True,
+            id="mismatch/allow/reverse: forged SNI cannot allow operator target",
+        ),
+        pytest.param(
+            "regular",
+            (TARGET_NAME, 80),
+            make_http_get(FORGED_NAME, 80),
+            [],
+            [PINNED_PATTERN],
+            None,
+            True,
+            id="mismatch/allow/regular: forged Host cannot allow a different target",
+        ),
+        pytest.param(
+            "regular",
+            (TARGET_NAME, 443),
+            b"",
+            [],
+            [PINNED_PATTERN],
+            FORGED_NAME,
+            True,
+            id="mismatch/allow/regular: forged existing client.sni cannot allow",
+        ),
+        # With both options set, the allow gate and the ignore exemption both
+        # apply to the consistency-filtered identifier set.
+        pytest.param(
+            "regular",
+            (TARGET_NAME, 443),
+            make_client_hello_with_sni(FORGED_NAME),
+            [r"binary\.example\.com"],
+            [PINNED_PATTERN],
+            None,
+            True,
+            id="mismatch/allow+ignore: forged name fails the allow gate",
+        ),
+    ],
+)
+def test_exemption_decision_forge_matrix(
+    mode_spec: str,
+    server_address: Address,
+    data_client: bytes,
+    ignore_hosts: Sequence[str],
+    allow_hosts: Sequence[str],
+    client_sni: str | None,
+    expected: bool,
+):
+    nl = NextLayer()
+    with taddons.context(nl) as tctx:
+        tctx.configure(
+            nl,
+            ignore_hosts=list(ignore_hosts),
+            allow_hosts=list(allow_hosts),
+        )
+        client = Client(
+            peername=("192.168.0.42", 51234),
+            sockname=("0.0.0.0", 8080),
+            sni=client_sni,
+        )
+        ctx = Context(client, tctx.options)
+        ctx.client.proxy_mode = ProxyMode.parse(mode_spec)
+        ctx.server.address = server_address
+
+        assert nl._ignore_connection(ctx, data_client, b"") is expected
+
+
+def test_exemption_mismatch_is_logged(caplog):
+    caplog.set_level(logging.WARNING, logger="mitmproxy.addons.next_layer")
+    nl = NextLayer()
+    with taddons.context(nl) as tctx:
+        tctx.configure(nl, ignore_hosts=[PINNED_PATTERN])
+        ctx = Context(
+            Client(peername=("192.168.0.42", 51234), sockname=("0.0.0.0", 8080)),
+            tctx.options,
+        )
+        ctx.server.address = (TARGET_NAME, 443)
+        assert (
+            nl._ignore_connection(ctx, make_client_hello_with_sni(PINNED_NAME), b"")
+            is False
+        )
+    assert "conflicts with the authoritative destination" in caplog.text
+    assert PINNED_NAME in caplog.text
+    assert TARGET_NAME in caplog.text
+
+
+@pytest.mark.parametrize(
+    "host, expected",
+    [
+        ("Example.COM", "example.com"),
+        ("pinned.example.com.", "pinned.example.com"),
+        ("  pinned.example.com.  ", "pinned.example.com"),
+        ("192.0.2.1", "192.0.2.1"),
+        ("2001:db8::1", "2001:db8::1"),
+    ],
+)
+def test_canonical_host(host: str, expected: str):
+    assert canonical_host(host) == expected
+
+
+@pytest.mark.parametrize(
+    "authority, expected",
+    [
+        ("example.com:443", "example.com"),
+        ("example.com", "example.com"),
+        ("192.0.2.1:8080", "192.0.2.1"),
+        ("[2001:db8::1]:443", "2001:db8::1"),
+        ("[2001:db8::1]", "2001:db8::1"),
+    ],
+)
+def test_authority_hostname(authority: str, expected: str):
+    assert authority_hostname(authority) == expected
+
+
+def test_regex_matches_any():
+    assert regex_matches_any([r"example\.com"], ["decoy:443", "example.com:443"])
+    assert not regex_matches_any([r"example\.com"], ["decoy.example:443"])
+    assert not regex_matches_any([r"no-such-host"], ["example.com:443"])
+    assert not regex_matches_any([r".+"], [])
+
+
+@pytest.mark.parametrize(
+    "mode_spec, address, data_client, expected",
+    [
+        # DTLS ClientHello carrying SNI example.com against a different name target.
+        pytest.param(
+            "wireguard",
+            (TARGET_NAME, 443),
+            dtls_client_hello_with_extensions,
+            False,
+            id="udp/dtls: forged SNI mismatch is not ignored",
+        ),
+        # QUIC ClientHello carrying SNI example.com against a different name target.
+        pytest.param(
+            "transparent",
+            (TARGET_NAME, 443),
+            quic_client_hello,
+            False,
+            id="udp/quic: forged SNI mismatch is not ignored",
+        ),
+        # Same DTLS bytes against an IP destination: the SNI remains the name
+        # signal and the matching ignore pattern applies (legit-style exemption).
+        pytest.param(
+            "transparent",
+            ("192.0.2.10", 443),
+            dtls_client_hello_with_extensions,
+            True,
+            id="udp/dtls: SNI name exemption preserved for IP destination",
+        ),
+    ],
+)
+def test_udp_forged_sni_consistency(mode_spec, address, data_client, expected):
+    nl = NextLayer()
+    with taddons.context(nl) as tctx:
+        tctx.configure(nl, ignore_hosts=[r"example\.com"])
+        ctx = Context(
+            Client(peername=("192.168.0.42", 51234), sockname=("0.0.0.0", 8080)),
+            tctx.options,
+        )
+        ctx.client.transport_protocol = "udp"
+        ctx.client.proxy_mode = ProxyMode.parse(mode_spec)
+        ctx.server.address = address
+        assert nl._ignore_connection(ctx, data_client, b"") is expected
+
+
+# ---------------------------------------------------------------------------
+# Layer-stack consequences of the exemption decision: a mismatch must keep the
+# connection on the interception stack (so later policy layers run), while a
+# legitimate consistent exemption yields a flow-less ignored raw layer.
+# ---------------------------------------------------------------------------
+
+
+def _exemption_stack_context(
+    tctx, mode_spec: str, top_layer: type[Layer], address: Address
+):
+    ctx = Context(
+        Client(peername=("192.168.0.42", 51234), sockname=("0.0.0.0", 8080)),
+        tctx.options,
+    )
+    ctx.client.proxy_mode = ProxyMode.parse(mode_spec)
+    ctx.server.address = address
+    ctx.layers = [top_layer(ctx)]
+    return ctx
+
+
+def test_mismatch_keeps_interception_stack_regular():
+    nl = NextLayer()
+    with taddons.context(nl) as tctx:
+        tctx.configure(nl, ignore_hosts=[PINNED_PATTERN])
+        # Post-CONNECT decision in a regular proxy: the CONNECT authority is the
+        # real target, the tunneled ClientHello carries a forged pinned SNI.
+        ctx = _exemption_stack_context(
+            tctx, "regular", modes.HttpProxy, (TARGET_NAME, 443)
+        )
+        ctx.layers = [
+            modes.HttpProxy(ctx),
+            HttpLayer(ctx, HTTPMode.regular),
+            HttpStream(ctx, stream_id=1),
+        ]
+        layer = nl._next_layer(ctx, make_client_hello_with_sni(PINNED_NAME), b"")
+        assert isinstance(layer, ServerTLSLayer)
+        assert isinstance(ctx.layers[-1], ClientTLSLayer)
+        # No ignored raw layer / no exemption: the TLS interception stack is used.
+        assert not any(isinstance(x, TCPLayer) and x.flow is None for x in ctx.layers)
+
+
+def test_consistent_pinning_grants_ignored_tcp_layer_transparent():
+    nl = NextLayer()
+    with taddons.context(nl) as tctx:
+        tctx.configure(nl, ignore_hosts=[PINNED_PATTERN])
+        ctx = _exemption_stack_context(
+            tctx, "transparent", modes.TransparentProxy, TRANSPARENT_IP
+        )
+        layer = nl._next_layer(ctx, make_client_hello_with_sni(PINNED_NAME), b"")
+        assert isinstance(layer, TCPLayer)
+        assert layer.flow is None  # ignored: raw relay, no flow / no policy layers
+
+
+def test_mismatch_keeps_interception_stack_reverse():
+    nl = NextLayer()
+    with taddons.context(nl) as tctx:
+        tctx.configure(nl, ignore_hosts=[PINNED_PATTERN])
+        ctx = _exemption_stack_context(
+            tctx,
+            "reverse:https://policy-target.example:443",
+            modes.ReverseProxy,
+            (TARGET_NAME, 443),
+        )
+        layer = nl._next_layer(ctx, make_client_hello_with_sni(PINNED_NAME), b"")
+        assert isinstance(layer, ServerTLSLayer)
+        assert any(isinstance(x, HttpLayer) for x in ctx.layers)
+        assert not any(isinstance(x, TCPLayer) for x in ctx.layers)
+
+
+def test_allow_mismatch_falls_back_to_ignored_layer_regular():
+    nl = NextLayer()
+    with taddons.context(nl) as tctx:
+        tctx.configure(nl, allow_hosts=[PINNED_PATTERN])
+        ctx = _exemption_stack_context(
+            tctx, "regular", modes.HttpProxy, (TARGET_NAME, 443)
+        )
+        ctx.layers = [
+            modes.HttpProxy(ctx),
+            HttpLayer(ctx, HTTPMode.regular),
+            HttpStream(ctx, stream_id=1),
+        ]
+        layer = nl._next_layer(ctx, make_client_hello_with_sni(PINNED_NAME), b"")
+        assert isinstance(layer, TCPLayer)
+        assert layer.flow is None  # not allowlisted by the authoritative target
 
 
 @dataclass

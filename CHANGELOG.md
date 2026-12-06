@@ -7,6 +7,16 @@
 
 ## Unreleased: mitmproxy next
 
+- Fix a host-exemption bypass where a client could forge the ClientHello SNI
+  or HTTP `Host` header to an `ignore_hosts`/`allow_hosts` name that did not
+  match the authoritative destination (CONNECT target, reverse-proxy spec, or
+  transparent/WireGuard/local redirect address). Client-asserted names are now
+  only used for the exemption decision when they are consistent with a
+  hostname destination; a mismatch fails safe per option (`ignore_hosts`
+  proceeds to interception/policy, `allow_hosts` falls back to passthrough).
+  Legitimate certificate-pinning exemptions with consistent names, including
+  SNI/Host-based matching against IP destinations in transparent/WireGuard/
+  local modes, are preserved.
 - Update aioquic to 1.9.0, which adds post-quantum key exchange and HelloRetryRequest support to
   QUIC. Cancelling an HTTP/3 request no longer cuts off a complete response the client has not
   acknowledged yet, and requests to an HTTP/3 server which sent GOAWAY fail straight away.

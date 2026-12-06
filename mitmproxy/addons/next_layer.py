@@ -17,6 +17,7 @@ that sets nextlayer.layer works just as well.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import re
 import sys
@@ -73,6 +74,46 @@ def stack_match(
 
 class NeedsMoreData(Exception):
     """Signal that the decision on which layer to put next needs to be deferred within the NextLayer addon."""
+
+
+def canonical_host(host: str) -> str:
+    """
+    Normalize a hostname for identity comparison: lower-case and strip a trailing
+    root dot (fully-qualified domain notation). This deliberately does not perform
+    IDNA conversion: the consistency check only compares names that both sides
+    already present in wire/option form.
+    """
+    return host.strip().lower().removesuffix(".")
+
+
+def is_ip_literal(host: str) -> bool:
+    """Return True if ``host`` is an IPv4/IPv6 literal (optionally bracketed)."""
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return False
+    return True
+
+
+def authority_hostname(authority: str) -> str:
+    """
+    Extract the hostname/IP part from an authority value such as ``example.com:443``,
+    ``[2001:db8::1]:443`` or a bare ``example.com``.
+    """
+    if authority.startswith("["):
+        return authority[1:].split("]", 1)[0]
+    if match := re.search(r":\d+$", authority):
+        return authority[: match.start()]
+    return authority
+
+
+def regex_matches_any(patterns: Sequence[str], hosts: Sequence[str]) -> bool:
+    """Return True if any regex in ``patterns`` matches any ``host`` (case-insensitive)."""
+    return any(
+        re.search(pattern, host, re.IGNORECASE) is not None
+        for host in hosts
+        for pattern in patterns
+    )
 
 
 class NextLayer:
@@ -208,6 +249,32 @@ class NextLayer:
 
         Raises:
             NeedsMoreData, if we need to wait for more input data.
+
+        Exemption matching is anchored on the authoritative destination endpoint
+        (`Server.address` / `Server.peername`): the reverse-proxy spec, the kernel
+        redirect destination (transparent mode), the WireGuard/local redirect
+        endpoint, or the exact CONNECT/SOCKS target that the proxy connects to.
+
+        Names claimed by the client — the TLS/DTLS/QUIC ClientHello SNI, the HTTP
+        Host header, and the SNI of an already established client TLS session — are
+        fully attacker-controlled. Such a claimed name may only influence the
+        decision when it is consistent with the destination hostname. A claimed
+        name that contradicts the target is discarded for exemption matching:
+
+        * With ``ignore_hosts`` (a denylist of interception), a match on a forged
+          name must not exempt a different connection. On mismatch we fail toward
+          interception, so subsequent policy layers still run.
+        * With ``allow_hosts`` (an allowlist of interception), a match on a forged
+          name must not make a non-allowlisted authoritative destination appear
+          allowed. On mismatch we fall back to ignore/passthrough, preserving the
+          restrictive default of the allowlist.
+
+        When the destination is an IP literal (transparent, WireGuard, local/TUN
+        redirect modes), there is no destination hostname to compare the claimed
+        name against. The claimed name then remains the only available hostname
+        signal, which preserves the documented best-effort exemption of
+        certificate-pinned hosts in those modes (operators should prefer IP-based
+        patterns there).
         """
         if not ctx.options.ignore_hosts and not ctx.options.allow_hosts:
             return False
@@ -216,50 +283,104 @@ class NextLayer:
             context.client.proxy_mode, mode_specs.WireGuardMode
         ) and context.server.address == ("10.0.0.53", 53):
             return False
-        hostnames: list[str] = []
+
+        # Authoritative destination identifiers, always eligible for matching.
+        destination_hosts: list[str] = []
+        destination_name: str | None = None
+        destination_port: int | None = None
         if context.server.peername:
             host, port, *_ = context.server.peername
-            hostnames.append(f"{host}:{port}")
+            destination_hosts.append(f"{host}:{port}")
         if context.server.address:
             host, port, *_ = context.server.address
-            hostnames.append(f"{host}:{port}")
+            destination_hosts.append(f"{host}:{port}")
+            destination_port = port
+            if not is_ip_literal(host):
+                destination_name = canonical_host(host)
 
-            # We also want to check for TLS SNI and HTTP host headers, but in order to ignore connections based on that
-            # they must have a destination address. If they don't, we don't know how to establish an upstream connection
-            # if we ignore.
+        # Client-asserted names are only admitted when they corroborate the
+        # authoritative destination name.
+        asserted_hosts: list[str] = []
+        if context.server.address and destination_port is not None:
             if host_header := self._get_host_header(context, data_client, data_server):
-                if not re.search(r":\d+$", host_header):
-                    host_header = f"{host_header}:{port}"
-                hostnames.append(host_header)
+                if self._asserted_name_is_consistent(
+                    authority_hostname(host_header),
+                    destination_name,
+                    context,
+                    "HTTP Host header",
+                ):
+                    if re.search(r":\d+$", host_header):
+                        asserted_hosts.append(host_header)
+                    else:
+                        asserted_hosts.append(f"{host_header}:{destination_port}")
             if (
                 client_hello := self._get_client_hello(context, data_client)
             ) and client_hello.sni:
-                hostnames.append(f"{client_hello.sni}:{port}")
+                if self._asserted_name_is_consistent(
+                    client_hello.sni,
+                    destination_name,
+                    context,
+                    "ClientHello SNI",
+                ):
+                    asserted_hosts.append(f"{client_hello.sni}:{destination_port}")
             if context.client.sni:
-                # Hostname may be allowed, TLS is already established, and we have another next layer decision.
-                hostnames.append(f"{context.client.sni}:{port}")
+                if self._asserted_name_is_consistent(
+                    context.client.sni,
+                    destination_name,
+                    context,
+                    "client TLS SNI",
+                ):
+                    asserted_hosts.append(f"{context.client.sni}:{destination_port}")
 
+        hostnames = [*destination_hosts, *asserted_hosts]
         if not hostnames:
             return False
 
-        if ctx.options.allow_hosts:
-            not_allowed = not any(
-                re.search(rex, host, re.IGNORECASE)
-                for host in hostnames
-                for rex in ctx.options.allow_hosts
-            )
-            if not_allowed:
-                return True
+        if ctx.options.allow_hosts and not regex_matches_any(
+            ctx.options.allow_hosts, hostnames
+        ):
+            # Safe mismatch behavior for allow_hosts: the allowlist gates
+            # interception, and a forged name cannot broaden it.
+            return True
 
-        if ctx.options.ignore_hosts:
-            ignored = any(
-                re.search(rex, host, re.IGNORECASE)
-                for host in hostnames
-                for rex in ctx.options.ignore_hosts
-            )
-            if ignored:
-                return True
+        if ctx.options.ignore_hosts and regex_matches_any(
+            ctx.options.ignore_hosts, hostnames
+        ):
+            # Safe mismatch behavior for ignore_hosts: an exemption requires a
+            # match on the authoritative destination or a consistent claimed name.
+            return True
 
+        return False
+
+    @staticmethod
+    def _asserted_name_is_consistent(
+        asserted_name: str,
+        destination_name: str | None,
+        context: Context,
+        source: str,
+    ) -> bool:
+        """
+        Determine whether a client-asserted hostname may be used for the exemption
+        decision.
+
+        Returns ``True`` when the name is admitted. If the destination is an IP
+        literal there is no name authority, so the asserted name is admitted as
+        the best available hostname signal. Otherwise both names must be canonically
+        equal; a conflict is logged and the asserted name is rejected.
+        """
+        if destination_name is None:
+            return True
+        if canonical_host(asserted_name) == destination_name:
+            return True
+        logger.warning(
+            "Rejecting client-asserted %s %r for the host exemption decision: it "
+            "conflicts with the authoritative destination %r (client %s). A forged "
+            "name cannot exempt this connection from the configured policy.",
+            source,
+            canonical_host(asserted_name),
+            destination_name,
+            context.client.peername,
+        )
         return False
 
     @staticmethod

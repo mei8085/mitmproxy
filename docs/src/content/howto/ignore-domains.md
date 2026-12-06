@@ -45,6 +45,34 @@ There are two important quirks to consider:
   ignored.**[^1] The ignore pattern is applied on CONNECT requests, which
   initiate HTTPS or clear-text WebSocket connections.
 
+### Forged SNI/Host names cannot bypass the exemption decision
+
+The destination address that mitmproxy actually connects to (the CONNECT
+authority in regular/upstream mode, the fixed reverse-proxy target, or the
+kernel/WireGuard/local redirect destination in transparent-like modes) is the
+authoritative target. The ClientHello SNI and HTTP `Host` header are
+client-controlled and may be forged.
+
+When the authoritative destination is a hostname, an SNI/Host name is only
+used for the `ignore_hosts`/`allow_hosts` decision if it is consistent with
+that destination (case-insensitive, ignoring a trailing root dot). A claimed
+name that contradicts the target is discarded:
+
+- With `ignore_hosts`, a forged name matching an exemption pattern no longer
+  exempts a different connection; the connection is intercepted and all later
+  policy layers still run (fail-closed toward interception).
+- With `allow_hosts`, a forged name matching the allowlist no longer makes a
+  different, non-allowlisted destination appear allowed; the connection is
+  passed through without interception, preserving the allowlist's restrictive
+  default.
+
+When the destination is an IP literal (typical for transparent, WireGuard and
+local redirect modes), there is no destination hostname to compare against, so
+the SNI/Host remains the only hostname signal and hostname-based pinning
+exemptions keep working as before. For a strong guarantee in those modes,
+prefer IP-based patterns (see the examples below), which match the
+authoritative destination address directly.
+
 ## Tutorial
 
 If you just want to ignore one specific domain, there's usually a bulletproof
